@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.db
+test_orderlens.db
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+.vite/
+
+# Environment & Secrets
+.env
+.env.example
+backend/.env
+frontend/.env
+frontend/.env.local
+
+# User Uploads (keep folder structure)
+uploads/*
+!uploads/.gitkeep
+
+# Python testing
+.pytest_cache/
+.coverage
+htmlcov/
+
+# IDE
+.vscode/
+.idea/
+
+# Logs
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
