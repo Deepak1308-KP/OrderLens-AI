@@ -2,6 +2,7 @@ import io
 import json
 import logging
 import re
+import time
 
 from django.conf import settings
 from google import genai
@@ -59,6 +60,11 @@ def _strip_json_fences(raw_text: str) -> str:
     return text
 
 
+def _is_transient_or_fallback_error(exc: Exception) -> bool:
+    msg = str(exc).upper()
+    return any(code in msg for code in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND"))
+
+
 def extract_order_with_gemini(image: Image.Image) -> tuple[GeminiExtractionOutput, str]:
     api_key = (settings.GEMINI_API_KEY or "").strip()
     if not api_key or api_key == "your_gemini_api_key_here":
@@ -70,22 +76,54 @@ def extract_order_with_gemini(image: Image.Image) -> tuple[GeminiExtractionOutpu
     image.save(img_bytes, format="PNG")
     png_data = img_bytes.getvalue()
 
-    try:
-        client = genai.Client(api_key=api_key)
-        response = client.models.generate_content(
-            model=settings.GEMINI_MODEL,
-            contents=[
-                types.Part.from_bytes(data=png_data, mime_type="image/png"),
-                EXTRACTION_PROMPT,
-            ],
-            config=types.GenerateContentConfig(
-                temperature=0.1,
-                response_mime_type="application/json",
-            ),
-        )
-    except Exception as exc:
-        logger.exception("Gemini Vision API request failed")
-        raise GeminiProcessingError(f"Gemini Vision API error: {exc}") from exc
+    candidate_models = [settings.GEMINI_MODEL]
+    for fallback in ("gemini-2.5-flash", "gemini-2.0-flash", "gemini-3.5-flash"):
+        if fallback not in candidate_models:
+            candidate_models.append(fallback)
+
+    client = genai.Client(api_key=api_key)
+    response = None
+    used_model = settings.GEMINI_MODEL
+    last_exc: Exception | None = None
+
+    for model_name in candidate_models:
+        for attempt in range(2):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=[
+                        types.Part.from_bytes(data=png_data, mime_type="image/png"),
+                        EXTRACTION_PROMPT,
+                    ],
+                    config=types.GenerateContentConfig(
+                        temperature=0.1,
+                        response_mime_type="application/json",
+                    ),
+                )
+                used_model = model_name
+                break
+            except Exception as exc:
+                last_exc = exc
+                logger.warning(
+                    "Gemini Vision API attempt %s failed for model=%s: %s",
+                    attempt + 1,
+                    model_name,
+                    exc,
+                )
+                if not _is_transient_or_fallback_error(exc):
+                    raise GeminiProcessingError(f"Gemini Vision API error: {exc}") from exc
+                if attempt == 0 and any(k in str(exc).upper() for k in ("503", "UNAVAILABLE", "429")):
+                    time.sleep(0.8)
+                    continue
+                break
+        if response is not None:
+            break
+
+    if response is None:
+        logger.error("All Gemini models failed: %s", last_exc)
+        raise GeminiProcessingError(
+            "Gemini Vision AI is temporarily experiencing high demand (503). Please retry in a few seconds or continue with Manual Entry."
+        ) from last_exc
 
     raw_response_text = getattr(response, "text", None) or ""
     if not raw_response_text.strip():
@@ -104,4 +142,4 @@ def extract_order_with_gemini(image: Image.Image) -> tuple[GeminiExtractionOutpu
         logger.error("Gemini JSON failed Pydantic schema validation: %s", exc)
         raise GeminiProcessingError(f"AI response failed schema validation: {exc.errors()[0]['msg']}") from exc
 
-    return validated, settings.GEMINI_MODEL
+    return validated, used_model
